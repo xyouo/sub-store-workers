@@ -212,56 +212,39 @@ const peggyPrecompilePlugin = {
             { filter: /parsers[\\/]peggy[\\/].*\.js$/ },
             async (args) => {
                 // 仅处理原始源码
-                if (!args.path.startsWith(peggyDir)) return null;
+                if (!args.path.startsWith(peggyDir + path.sep)) return null;
 
                 const source = fs.readFileSync(args.path, 'utf8');
 
-                // \u63d0\u53d6\u6587\u6cd5\u5b57\u7b26\u4e32
-                const grammarMatch = source.match(
-                    /const grammars\s*=\s*String\.raw`([\s\S]*?)`;/,
+                // 只预编译文法，保留上游模块的导出和 parse 包装器。
+                const grammarPattern = /^const grammars\s*=\s*String\.raw\x60([\s\S]*?)\x60;[ \t]*\r?$/gm;
+                const importPattern = /^import peggy from ['"]peggy['"];[ \t]*\r?\n/gm;
+                const generatePattern = /\bpeggy\.generate\(grammars\)/g;
+                const grammars = [...source.matchAll(grammarPattern)];
+                const imports = [...source.matchAll(importPattern)];
+                const generations = [...source.matchAll(generatePattern)];
+                // 同目录的手写解析器不需要预编译。
+                if (!grammars.length && !imports.length && !generations.length) return null;
+                if (grammars.length !== 1 || imports.length !== 1 || generations.length !== 1) {
+                    throw new Error(
+                        '[peggy-precompile] Unexpected parser module layout: ' + args.path,
+                    );
+                }
+
+                const peggy = require('peggy');
+                const parserSource = peggy.generate(grammars[0][1], {
+                    output: 'source',
+                    format: 'bare',
+                });
+                const contents = source
+                    .replace(importPattern, '')
+                    .replace(grammarPattern, '')
+                    .replace(generatePattern, () => '(' + parserSource + ')');
+
+                console.log(
+                    '[peggy-precompile] Pre-compiled: ' + path.basename(args.path),
                 );
-                if (!grammarMatch) {
-                    console.warn(
-                        `[peggy-precompile] Could not find grammar in ${args.path}`,
-                    );
-                    return null;
-                }
-
-                const grammar = grammarMatch[1];
-
-                try {
-                    const peggy = require('peggy');
-                    // 生成解析器源码
-                    const parserSource = peggy.generate(grammar, {
-                        output: 'source',
-                        format: 'commonjs',
-                    });
-
-                    // 构建替代模块
-                    const contents = `
-let parser;
-export default function getParser() {
-    if (!parser) {
-        parser = (function() {
-            var module = { exports: {} };
-            var exports = module.exports;
-            ${parserSource}
-            return module.exports;
-        })();
-    }
-    return parser;
-}
-`;
-                    console.log(
-                        `[peggy-precompile] Pre-compiled: ${path.basename(args.path)}`,
-                    );
-                    return { contents, loader: 'js' };
-                } catch (e) {
-                    console.error(
-                        `[peggy-precompile] Failed to compile ${path.basename(args.path)}: ${e.message}`,
-                    );
-                    return null; // 回退到原始处理
-                }
+                return { contents, loader: 'js' };
             },
         );
     },
